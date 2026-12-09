@@ -9,25 +9,20 @@ import os
 import re
 import signal
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
 SITE_URL = "https://basimevi.gov.ct.tr/"
 STATE_PATH = Path(__file__).with_name("state.json")
 USER_AGENT = "Mozilla/5.0 (compatible; KKTC-Resmi-Gazete-Monitor/1.0)"
-PDF_LINK_RE = re.compile(
-    r"""<a\b[^>]*href=["'](?P<href>[^"']*\.pdf(?:\?[^"']*)?)["'][^>]*>
-        \s*(?:<[^>]+>\s*)*(?P<number>\d{1,4})\s*(?:</[^>]+>\s*)*
-        </a>(?P<tail>.{0,1500}?)
-        (?P<date>\d{1,2}\.\d{1,2}\.\d{4})""",
-    re.IGNORECASE | re.DOTALL | re.VERBOSE,
-)
 TAG_RE = re.compile(r"<[^>]+>")
 SPACE_RE = re.compile(r"\s+")
 
@@ -75,7 +70,26 @@ def read_official(req: urllib.request.Request, timeout: int) -> bytes:
     except urllib.error.URLError as exc:
         if not isinstance(exc.reason, ssl.SSLCertVerificationError):
             raise
-        print("UYARI: Basımevi TLS sertifikası doğrulanamadı; yalnızca herkese açık resmî sayfa için geçici istisna kullanılıyor.")
+        print(f"UYARI: Basımevi TLS doğrulama hatası: {exc.reason}")
+        # Inspect the presented chain with SNI. Diagnostics only: never add an
+        # unverified certificate to a trusted root store.
+        try:
+            result = subprocess.run(
+                ["openssl", "s_client", "-connect", f"{SITE_HOST}:443", "-servername", SITE_HOST, "-showcerts"],
+                input=b"", capture_output=True, timeout=8,
+            )
+            certs = re.findall(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", result.stdout, re.S)
+            print(f"TLS sunucusunun sunduğu sertifika sayısı: {len(certs)}")
+            for index, cert in enumerate(certs):
+                info = subprocess.run(
+                    ["openssl", "x509", "-noout", "-subject", "-issuer", "-dates", "-ext", "authorityInfoAccess"],
+                    input=cert, capture_output=True, timeout=3,
+                )
+                print(f"TLS sertifika {index + 1}: {info.stdout.decode('utf-8', 'replace')[:1500]}")
+            print(result.stderr.decode("utf-8", "replace")[-1200:])
+        except (OSError, subprocess.SubprocessError) as diagnostic_error:
+            print(f"TLS tanı bilgisi alınamadı: {diagnostic_error}")
+        print("UYARI: Yalnızca herkese açık resmî sayfa için geçici SSL istisnası kullanılıyor.")
         _site_tls_warning = True
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
@@ -127,34 +141,62 @@ def clean_text(raw: str) -> str:
     return SPACE_RE.sub(" ", html.unescape(TAG_RE.sub(" ", raw))).strip()
 
 
-def extract_summary(page: str, match: re.Match[str], number: str, issue_date: str) -> str:
-    row_start = page.rfind("<tr", 0, match.start())
-    row_end = page.find("</tr>", match.end())
-    if row_start == -1 or row_end == -1 or row_end - row_start > 30000:
-        return ""
-    text = clean_text(page[row_start:row_end])
-    text = re.sub(rf"^\s*{re.escape(number)}\s*", "", text)
-    text = text.replace(issue_date, "", 1).strip(" |:-")
-    return text[:850].rstrip()
+class GazetteTableParser(HTMLParser):
+    """Collect each table row separately; never match links across rows."""
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: list[list[dict[str, Any]]] = []
+        self.stack: list[dict[str, Any]] = []
+        self.anchors: list[dict[str, Any]] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "tr":
+            self.stack.append({"cells": [], "cell": None})
+        elif tag in ("td", "th") and self.stack:
+            cell = {"text": [], "links": []}
+            self.stack[-1]["cells"].append(cell)
+            self.stack[-1]["cell"] = cell
+        elif tag == "a" and self.stack:
+            cell = self.stack[-1]["cell"]
+            if cell is not None:
+                anchor = {"href": dict(attrs).get("href") or "", "text": []}
+                cell["links"].append(anchor)
+                self.anchors.append(anchor)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.anchors:
+            self.anchors.pop()
+        elif tag in ("td", "th") and self.stack:
+            self.stack[-1]["cell"] = None
+        elif tag == "tr" and self.stack:
+            row = self.stack.pop()
+            if row["cells"]:
+                self.rows.append(row["cells"])
+
+    def handle_data(self, data):
+        for row in self.stack:
+            if row["cell"] is not None:
+                row["cell"]["text"].append(data)
+        for anchor in self.anchors:
+            anchor["text"].append(data)
 
 
-def fetch_issues() -> list[dict[str, str]]:
-    cache_buster = int(time.time())
-    page_url = f"{SITE_URL}?_monitor={cache_buster}"
-    page = request(page_url, timeout=40, attempts=1).decode("utf-8", errors="replace")
-    issues: list[dict[str, str]] = []
-    seen: set[tuple[int, int]] = set()
+def normalized(parts: list[str]) -> str:
+    return SPACE_RE.sub(" ", " ".join(parts)).strip()
 
-    for match in PDF_LINK_RE.finditer(page):
-        href = html.unescape(match.group("href"))
-        pdf_number_match = re.search(r"/(\d{1,4})\.pdf(?:\?|$)", href, re.IGNORECASE)
-        number = match.group("number")
-        if pdf_number_match and int(pdf_number_match.group(1)) != int(number):
-            print(f"UYARI: Sayı/PDF uyuşmazlığı atlandı: {number} / {pdf_number_match.group(1)}")
+
+def parse_issues(page: str) -> list[dict[str, str]]:
+    parser = GazetteTableParser()
+    parser.feed(page)
+    issues: dict[tuple[int, int], dict[str, str]] = {}
+    for row in parser.rows:
+        # Publication number and date are in the first two columns. Nested
+        # content tables are ignored unless they independently satisfy both.
+        if len(row) < 2:
             continue
-        issue_date = match.group("date")
-        pdf_url = urllib.parse.urljoin(SITE_URL, href)
-        if not is_official_url(pdf_url):
+        number = normalized(row[0]["text"])
+        issue_date = normalized(row[1]["text"])
+        if not re.fullmatch(r"\d{1,4}", number) or not re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{4}", issue_date):
             continue
         try:
             published = datetime.strptime(issue_date, "%d.%m.%Y").date()
@@ -162,25 +204,41 @@ def fetch_issues() -> list[dict[str, str]]:
             continue
         if published > date.today():
             continue
-        # A newspaper number is unique within its publication year.
-        # Keep the first entry in the official newest-first list.
-        key = (published.year, int(number))
-        if key in seen:
-            print(f"UYARI: Tekrarlanan sayı atlandı: {number} — {issue_date}")
+        pdf_url = ""
+        for cell in row:
+            for anchor in cell["links"]:
+                href = urllib.parse.urljoin(SITE_URL, anchor["href"])
+                if not is_official_url(href):
+                    continue
+                path = urllib.parse.unquote(urllib.parse.urlsplit(href).path)
+                match = re.search(r"/(\d{4})/(\d{1,4})\.pdf$", path, re.I)
+                if match and int(match[1]) == published.year and int(match[2]) == int(number):
+                    pdf_url = href
+                    break
+            if pdf_url:
+                break
+        if not pdf_url:
+            print(f"UYARI: Aynı satırda doğrulanmış PDF yok: {number} — {issue_date}")
             continue
-        seen.add(key)
-        issues.append(
-            {
-                "number": number,
-                "date": issue_date,
-                "url": pdf_url,
-                "tls_warning": "yes" if _site_tls_warning else "",
-                "summary": extract_summary(page, match, number, issue_date),
-            }
-        )
+        key = (published.year, int(number))
+        if key in issues:
+            continue
+        issues[key] = {
+            "number": str(int(number)),
+            "date": issue_date,
+            "url": pdf_url,
+            "tls_warning": "yes" if _site_tls_warning else "",
+            "summary": " ".join(normalized(cell["text"]) for cell in row[2:])[:850].strip(),
+        }
+    return sorted(issues.values(), key=issue_order, reverse=True)
 
+
+def fetch_issues() -> list[dict[str, str]]:
+    page_url = f"{SITE_URL}?_monitor={int(time.time())}"
+    page = request(page_url, timeout=40, attempts=1).decode("utf-8", errors="replace")
+    issues = parse_issues(page)
     if not issues:
-        raise RuntimeError("Sayfadaki Resmî Gazete kayıtları bulunamadı; site yapısı değişmiş olabilir.")
+        raise RuntimeError("Resmî Gazete tablosundaki aynı satıra ait sayı, tarih ve PDF eşleşmeleri bulunamadı.")
     return issues
 
 
@@ -277,6 +335,10 @@ def main() -> int:
 
     latest = max(issues, key=issue_order)
     old_order = state_order(state)
+    # A parser regression must not silently mark a very incomplete archive OK.
+    if len(issues) < min(20, max(1, old_order[1])) and latest["date"].endswith(str(old_order[0])):
+        print(f"HATA: Resmî tablo beklenenden az kayıt içeriyor: {len(issues)}", file=sys.stderr)
+        return 1
     latest_order = issue_order(latest)
 
     if latest_order < old_order:

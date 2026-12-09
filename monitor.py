@@ -8,6 +8,9 @@ import json
 import os
 import re
 import signal
+import ssl
+import subprocess
+import tempfile
 import sys
 import time
 import urllib.error
@@ -40,12 +43,109 @@ def _request_deadline_exceeded(_signum: int, _frame: Any) -> None:
     raise TimeoutError("HTTP isteği kesin süre sınırını aştı")
 
 
+# Only certificate issuer URLs on known public CA domains are allowed.
+# AIA certificates are untrusted until OpenSSL validates the complete chain.
+CA_DOMAINS = (
+    "digicert.com", "sectigo.com", "comodoca.com", "comodoca.net",
+    "globalsign.com", "globalsign.net", "letsencrypt.org", "pki.goog",
+    "entrust.net", "entrust.com", "ssl.com", "godaddy.com", "starfieldtech.com",
+    "certum.pl", "turktrust.com.tr", "e-tugra.com.tr", "kamusm.gov.tr",
+    "buypass.com", "identrust.com", "geotrust.com", "thawte.com",
+)
+SITE_HOST = urllib.parse.urlsplit(SITE_URL).hostname
+_site_context: ssl.SSLContext | None = None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _openssl(*args: str, input_data: bytes | None = None) -> bytes:
+    return subprocess.run(
+        ["openssl", *args], input=input_data, capture_output=True,
+        timeout=8, check=True,
+    ).stdout
+
+
+def _issuer_urls(cert: bytes) -> list[str]:
+    output = _openssl("x509", "-noout", "-ext", "authorityInfoAccess", input_data=cert)
+    return re.findall(r"CA Issuers\s*-\s*URI:([^\s]+)", output.decode("ascii", "replace"))
+
+
+def _download_issuer(url: str) -> bytes:
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if (
+        parsed.scheme not in ("http", "https")
+        or parsed.username or parsed.password
+        or parsed.port not in (None, 80, 443)
+        or not any(host == domain or host.endswith("." + domain) for domain in CA_DOMAINS)
+    ):
+        raise ValueError("Sertifika sağlayıcısı izin listesinde değil")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    with opener.open(url, timeout=5) as response:
+        data = response.read(131073)
+    if len(data) > 131072:
+        raise ValueError("Sertifika dosyası çok büyük")
+    try:
+        return _openssl("x509", "-inform", "DER", "-outform", "PEM", input_data=data)
+    except subprocess.CalledProcessError:
+        return _openssl("x509", "-inform", "PEM", "-outform", "PEM", input_data=data)
+
+
+def _repair_site_chain() -> ssl.SSLContext:
+    # This connection obtains a certificate ONLY, not website content.
+    # The leaf and any fetched issuer certificates must pass normal PKI
+    # and hostname validation before we make a verified HTTPS request.
+    assert SITE_HOST
+    leaf = ssl.get_server_certificate((SITE_HOST, 443), timeout=5).encode("ascii")
+    chain: list[bytes] = []
+    current = leaf
+    with tempfile.TemporaryDirectory() as directory:
+        leaf_file = Path(directory) / "leaf.pem"
+        chain_file = Path(directory) / "chain.pem"
+        leaf_file.write_bytes(leaf)
+        for _ in range(4):
+            urls = _issuer_urls(current)
+            issuer = None
+            for url in urls:
+                try:
+                    candidate = _download_issuer(url)
+                    if candidate != leaf and candidate not in chain:
+                        issuer = candidate
+                        break
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    continue
+            if issuer is None:
+                break
+            chain.append(issuer)
+            chain_file.write_bytes(b"".join(chain))
+            try:
+                _openssl(
+                    "verify", "-purpose", "sslserver", "-verify_hostname", SITE_HOST,
+                    "-untrusted", str(chain_file), str(leaf_file),
+                )
+            except subprocess.CalledProcessError:
+                current = issuer
+                continue
+            context = ssl.create_default_context()
+            # Do not trust an intermediate as a root; require a normal root chain.
+            if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+                context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+            context.load_verify_locations(cadata=b"".join(chain).decode("ascii"))
+            return context
+    raise SiteUnavailable("Basımevi sertifika zinciri güvenilir köke kadar doğrulanamadı")
+
+
 def request(
     url: str,
     data: bytes | None = None,
     timeout: int = 40,
     attempts: int = 3,
 ) -> bytes:
+    global _site_context
+    is_site = urllib.parse.urlsplit(url).hostname == SITE_HOST and data is None
     headers = {
         "User-Agent": USER_AGENT,
         "Cache-Control": "no-cache",
@@ -59,16 +159,26 @@ def request(
         previous_handler = signal.signal(signal.SIGALRM, _request_deadline_exceeded)
         signal.setitimer(signal.ITIMER_REAL, timeout)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                return response.read()
-        except (urllib.error.URLError, TimeoutError) as exc:
+            try:
+                with urllib.request.urlopen(req, timeout=timeout, context=_site_context if is_site else None) as response:
+                    return response.read()
+            except urllib.error.URLError as exc:
+                if not is_site or not isinstance(exc.reason, ssl.SSLCertVerificationError):
+                    raise
+                # Normal verification failed; try the CA's missing intermediate.
+                # Telegram never uses this fallback.
+                _site_context = _repair_site_chain()
+                with urllib.request.urlopen(req, timeout=timeout, context=_site_context) as response:
+                    return response.read()
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, subprocess.SubprocessError, SiteUnavailable) as exc:
             last_error = exc
             if attempt < attempts - 1:
                 time.sleep(3 * (attempt + 1))
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous_handler)
-    raise SiteUnavailable(f"İstek başarısız: {url} ({last_error})")
+    safe_target = SITE_URL if is_site else (urllib.parse.urlsplit(url).hostname or "HTTP")
+    raise SiteUnavailable(f"İstek başarısız: {safe_target} ({last_error})")
 
 
 def clean_text(raw: str) -> str:
@@ -90,7 +200,7 @@ def extract_summary(page: str, match: re.Match[str], number: str, issue_date: st
 def fetch_issues() -> list[dict[str, str]]:
     cache_buster = int(time.time())
     page_url = f"{SITE_URL}?_monitor={cache_buster}"
-    page = request(page_url, timeout=12, attempts=1).decode("utf-8", errors="replace")
+    page = request(page_url, timeout=40, attempts=1).decode("utf-8", errors="replace")
     issues: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -222,9 +332,9 @@ def main() -> int:
             "UYARI: Basımevi sitesi kısa hızlı takip boyunca cevap vermedi. "
             f"Sonraki planlı kontrolde yeniden denenecek. ({last_site_error})"
         )
-        return 0
+        return 1
 
-    latest = issues[0]
+    latest = max(issues, key=issue_order)
     old_order = state_order(state)
     latest_order = issue_order(latest)
 
@@ -257,9 +367,22 @@ def main() -> int:
         if not new_issues:
             new_issues = [latest]
 
-        for issue in sorted(new_issues, key=issue_order):
-            telegram_send(issue_message(issue))
-            print(f"Bildirim gönderildi: {issue['number']} — {issue['date']}")
+        ordered = sorted(new_issues, key=issue_order)
+        # Avoid flooding both chats after a long outage. Preserve normal per-issue
+        # notifications for ordinary updates, and summarize a large backlog.
+        if len(ordered) > 5:
+            listing = "\n".join(f"{issue['number']} — {issue['date']}" for issue in ordered)
+            message = (
+                f"📰 Resmî Gazete takibi yeniden güncellendi\n"
+                f"Listede {len(ordered)} yeni sayı bulundu.\n\n"
+                f"{listing}\n\nEn güncel gazete:\n{issue_message(latest)}"
+            )
+            telegram_send(message[:4000])
+            print(f"Toplu bildirim gönderildi: {len(ordered)} sayı; son sayı {latest['number']}")
+        else:
+            for issue in ordered:
+                telegram_send(issue_message(issue))
+                print(f"Bildirim gönderildi: {issue['number']} — {issue['date']}")
 
         state.update(
             {

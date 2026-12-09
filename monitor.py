@@ -8,6 +8,7 @@ import json
 import os
 import re
 import signal
+import ssl
 import sys
 import time
 import urllib.error
@@ -40,8 +41,50 @@ def _request_deadline_exceeded(_signum: int, _frame: Any) -> None:
     raise TimeoutError("HTTP isteği kesin süre sınırını aştı")
 
 
-MIRROR_URL = "https://mevzuatkibris.com"
 SITE_HOST = urllib.parse.urlsplit(SITE_URL).hostname
+_site_tls_warning = False
+
+
+def is_official_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    return (
+        parsed.scheme == "https" and parsed.hostname == SITE_HOST
+        and parsed.port in (None, 443) and not parsed.username and not parsed.password
+    )
+
+
+class OfficialOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_official_url(newurl):
+            raise urllib.error.URLError("Basımevi dışındaki yönlendirme reddedildi")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def read_official(req: urllib.request.Request, timeout: int) -> bytes:
+    global _site_tls_warning
+    # Scope the temporary exception to this public read-only official host.
+    # No Telegram credentials, cookies or POST requests use this opener.
+    if req.data is not None or not is_official_url(req.full_url):
+        raise ValueError("Geçersiz Basımevi isteği")
+    verified = urllib.request.build_opener(
+        OfficialOnlyRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context())
+    )
+    try:
+        with verified.open(req, timeout=timeout) as response:
+            return response.read()
+    except urllib.error.URLError as exc:
+        if not isinstance(exc.reason, ssl.SSLCertVerificationError):
+            raise
+        print("UYARI: Basımevi TLS sertifikası doğrulanamadı; yalnızca herkese açık resmî sayfa için geçici istisna kullanılıyor.")
+        _site_tls_warning = True
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        fallback = urllib.request.build_opener(
+            OfficialOnlyRedirect(), urllib.request.HTTPSHandler(context=context)
+        )
+        with fallback.open(req, timeout=timeout) as response:
+            return response.read()
 
 
 def request(
@@ -50,7 +93,7 @@ def request(
     timeout: int = 40,
     attempts: int = 3,
 ) -> bytes:
-    is_site = urllib.parse.urlsplit(url).hostname == SITE_HOST and data is None
+    is_site = is_official_url(url) and data is None
     headers = {
         "User-Agent": USER_AGENT,
         "Cache-Control": "no-cache",
@@ -64,6 +107,8 @@ def request(
         previous_handler = signal.signal(signal.SIGALRM, _request_deadline_exceeded)
         signal.setitimer(signal.ITIMER_REAL, timeout)
         try:
+            if is_site:
+                return read_official(req, timeout)
             with urllib.request.urlopen(req, timeout=timeout) as response:
                 return response.read()
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, SiteUnavailable) as exc:
@@ -96,7 +141,7 @@ def extract_summary(page: str, match: re.Match[str], number: str, issue_date: st
 def fetch_issues() -> list[dict[str, str]]:
     cache_buster = int(time.time())
     page_url = f"{SITE_URL}?_monitor={cache_buster}"
-    page = request(page_url, timeout=12, attempts=1).decode("utf-8", errors="replace")
+    page = request(page_url, timeout=40, attempts=1).decode("utf-8", errors="replace")
     issues: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -105,6 +150,15 @@ def fetch_issues() -> list[dict[str, str]]:
         pdf_number_match = re.search(r"/(\d{1,4})\.pdf(?:\?|$)", href, re.IGNORECASE)
         number = pdf_number_match.group(1) if pdf_number_match else match.group("number")
         issue_date = match.group("date")
+        pdf_url = urllib.parse.urljoin(SITE_URL, href)
+        if not is_official_url(pdf_url):
+            continue
+        try:
+            published = datetime.strptime(issue_date, "%d.%m.%Y").date()
+        except ValueError:
+            continue
+        if published > date.today():
+            continue
         key = (number, issue_date)
         if key in seen:
             continue
@@ -113,7 +167,8 @@ def fetch_issues() -> list[dict[str, str]]:
             {
                 "number": number,
                 "date": issue_date,
-                "url": urllib.parse.urljoin(SITE_URL, href),
+                "url": pdf_url,
+                "tls_warning": "yes" if _site_tls_warning else "",
                 "summary": extract_summary(page, match, number, issue_date),
             }
         )
@@ -121,81 +176,6 @@ def fetch_issues() -> list[dict[str, str]]:
     if not issues:
         raise RuntimeError("Sayfadaki Resmî Gazete kayıtları bulunamadı; site yapısı değişmiş olabilir.")
     return issues
-
-
-MONTHS_TR = {
-    "Ocak": 1, "Şubat": 2, "Mart": 3, "Nisan": 4, "Mayıs": 5,
-    "Haziran": 6, "Temmuz": 7, "Ağustos": 8, "Eylül": 9,
-    "Ekim": 10, "Kasım": 11, "Aralık": 12,
-}
-MIRROR_ISSUE_RE = re.compile(
-    r"(\d{1,4})\s*\.\s*sayı\s*(\d{1,2})\s+([^\d\s]+)\s+(\d{4})(?:\s*([\d.]+)\s*kayıt)?",
-    re.I,
-)
-ANCHOR_RE = re.compile(r"""<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>""", re.I | re.S)
-
-
-def fetch_mirror_issues() -> list[dict[str, str]]:
-    """Read the independently hosted, explicitly non-official archive over verified HTTPS."""
-    year = date.today().year
-    issues: dict[tuple[int, int], dict[str, str]] = {}
-    for archive_year in ([year - 1, year] if date.today().month == 1 else [year]):
-        archive_url = f"{MIRROR_URL}/sayilar/{archive_year}"
-        page = request(archive_url, timeout=20, attempts=1).decode("utf-8", errors="replace")
-        for anchor in ANCHOR_RE.finditer(page):
-            match = MIRROR_ISSUE_RE.search(clean_text(anchor.group(2)))
-            if not match:
-                continue
-            number, day, month_name, issue_year, records = match.groups()
-            month = MONTHS_TR.get(month_name)
-            if not month or int(issue_year) != archive_year:
-                continue
-            issue_date = date(archive_year, month, int(day))
-            if issue_date > date.today():
-                continue
-            detail_url = urllib.parse.urljoin(archive_url, html.unescape(anchor.group(1)))
-            parsed = urllib.parse.urlsplit(detail_url)
-            if parsed.scheme != "https" or parsed.hostname != "mevzuatkibris.com":
-                continue
-            if not parsed.path.startswith("/sayilar/"):
-                continue
-            key = (archive_year, int(number))
-            issues[key] = {
-                "number": number,
-                "date": issue_date.strftime("%d.%m.%Y"),
-                "url": detail_url,
-                "summary": f"Arşivde {records} kayıt listeleniyor." if records else "",
-                "source": "mirror",
-            }
-    # Some frontend versions stream the list rather than using ordinary anchors.
-    # The public daily page supplies a separate server-rendered date/number.
-    daily_url = f"{MIRROR_URL}/bugun"
-    daily = request(daily_url, timeout=20, attempts=1).decode("utf-8", errors="replace")
-    visible = clean_text(daily)
-    month_pattern = "|".join(MONTHS_TR)
-    latest_match = re.search(
-        rf"(\d{{1,2}})\s+({month_pattern})\s+(\d{{4}})\s*(?:[^\d\s,|—-]+\s*)?[,|—-]?\s*Sayı\s*:?\s*(\d{{1,4}})",
-        visible, re.I,
-    )
-    if latest_match:
-        day, month_name, issue_year, number = latest_match.groups()
-        month = next(v for k, v in MONTHS_TR.items() if k.casefold() == month_name.casefold())
-        issue_date = date(int(issue_year), month, int(day))
-        key = (int(issue_year), int(number))
-        if issue_date <= date.today() and key not in issues:
-            issues[key] = {
-                "number": number,
-                "date": issue_date.strftime("%d.%m.%Y"),
-                "url": daily_url,
-                "summary": "",
-                "source": "mirror",
-            }
-    if not issues:
-        # Log non-sensitive diagnostics, not full page contents.
-        title_match = re.search(r"<title[^>]*>(.*?)</title>", daily, re.I | re.S)
-        title = clean_text(title_match.group(1)) if title_match else "(başlık yok)"
-        raise RuntimeError(f"Yedek arşivde gazete sayıları bulunamadı. Günlük sayfa başlığı: {title[:180]}; HTML boyutu: {len(daily)}")
-    return sorted(issues.values(), key=issue_order, reverse=True)
 
 
 def load_state() -> dict[str, Any]:
@@ -253,7 +233,7 @@ def state_order(state: dict[str, Any]) -> tuple[int, int]:
 
 
 def issue_message(issue: dict[str, str], test: bool = False) -> str:
-    heading = "✅ Test başarılı" if test else ("📰 Yedek arşivde yeni KKTC Resmî Gazete" if issue.get("source") == "mirror" else "📰 Yeni KKTC Resmî Gazete yayımlandı")
+    heading = "✅ Test başarılı" if test else "📰 Yeni KKTC Resmî Gazete yayımlandı"
     lines = [
         heading,
         "",
@@ -262,15 +242,9 @@ def issue_message(issue: dict[str, str], test: bool = False) -> str:
     ]
     if issue.get("summary"):
         lines.extend(["", f"İçerik: {issue['summary']}"])
-    if issue.get("source") == "mirror":
-        lines.extend([
-            "", "Kaynak: Mevzuat Kıbrıs (bağımsız yedek arşiv).",
-            "Resmî site şu anda doğrulanamadı; yayımlanan belgeyi kontrol edin.",
-            f"Arşiv ve orijinal PDF bağlantısı: {issue['url']}",
-            f"Resmî ana sayfa: {SITE_URL}",
-        ])
-    else:
-        lines.extend(["", f"PDF: {issue['url']}", f"Ana sayfa: {SITE_URL}"])
+    if issue.get("tls_warning"):
+        lines.extend(["", "Not: Basımevi bağlantısının SSL sertifikası doğrulanamadı; haberde kullanmadan önce resmî belgeyi kontrol edin."])
+    lines.extend(["", f"PDF: {issue['url']}", f"Ana sayfa: {SITE_URL}"])
     return "\n".join(lines)[:4000]
 
 
@@ -281,7 +255,7 @@ def main() -> int:
         saved_issue = {
             "number": str(state.get("last_number", "—")),
             "date": str(state.get("last_date", "—")),
-            "url": str(state.get("last_url", SITE_URL)),
+            "url": str(state.get("last_url")) if is_official_url(str(state.get("last_url", ""))) else SITE_URL,
             "summary": "",
         }
         telegram_send(issue_message(saved_issue, test=True))
@@ -290,15 +264,10 @@ def main() -> int:
 
     try:
         issues = fetch_issues()
-        print("Resmî kaynak erişilebilir.")
-    except (SiteUnavailable, RuntimeError) as official_error:
-        print(f"UYARI: Resmî kaynak okunamadı: {official_error}")
-        try:
-            issues = fetch_mirror_issues()
-            print(f"Yedek arşiv okundu: {len(issues)} sayı.")
-        except (SiteUnavailable, RuntimeError, ValueError) as mirror_error:
-            print(f"HATA: Yedek arşiv de okunamadı: {mirror_error}", file=sys.stderr)
-            return 1
+        print(f"Resmî kaynak okundu: {len(issues)} sayı.")
+    except (SiteUnavailable, RuntimeError, ValueError) as official_error:
+        print(f"HATA: Resmî kaynak okunamadı: {official_error}", file=sys.stderr)
+        return 1
 
     latest = max(issues, key=issue_order)
     old_order = state_order(state)

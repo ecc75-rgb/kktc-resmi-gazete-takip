@@ -10,6 +10,7 @@ import re
 import signal
 import ssl
 import subprocess
+import tempfile
 import sys
 import time
 import urllib.error
@@ -37,7 +38,12 @@ def _request_deadline_exceeded(_signum: int, _frame: Any) -> None:
 
 
 SITE_HOST = urllib.parse.urlsplit(SITE_URL).hostname
-_site_tls_warning = False
+# Published by Let's Encrypt: YR1 -> Root YR (cross-signed) -> ISRG Root X1.
+# These are intermediates, not new trust anchors.
+CA_CHAIN_URLS = (
+    "https://letsencrypt.org/certs/gen-y/int-yr1.pem",
+    "https://letsencrypt.org/certs/gen-y/root-yr-by-x1.pem",
+)
 
 
 def is_official_url(url: str) -> bool:
@@ -55,10 +61,36 @@ class OfficialOnlyRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def repaired_tls_context() -> ssl.SSLContext:
+    # Download only fixed CA-published certificates using normal HTTPS.
+    # Validate both against the existing system roots before loading them.
+    certs: list[bytes] = []
+    for url in CA_CHAIN_URLS:
+        with urllib.request.urlopen(url, timeout=6, context=ssl.create_default_context()) as response:
+            if response.geturl() != url:
+                raise SiteUnavailable("Sertifika sağlayıcısı beklenmeyen yönlendirme döndürdü")
+            pem = response.read(65537)
+        if len(pem) > 65536 or pem.count(b"-----BEGIN CERTIFICATE-----") != 1:
+            raise SiteUnavailable("Geçersiz ara sertifika")
+        certs.append(pem)
+    with tempfile.TemporaryDirectory() as directory:
+        intermediate = Path(directory) / "yr1.pem"
+        cross_signed = Path(directory) / "yr-cross.pem"
+        intermediate.write_bytes(certs[0])
+        cross_signed.write_bytes(certs[1])
+        for command in (
+            ["openssl", "verify", str(cross_signed)],
+            ["openssl", "verify", "-untrusted", str(cross_signed), str(intermediate)],
+        ):
+            result = subprocess.run(command, capture_output=True, timeout=5, check=True)
+    context = ssl.create_default_context()
+    if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+        context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
+    context.load_verify_locations(cadata=b"\n".join(certs).decode("ascii"))
+    return context
+
+
 def read_official(req: urllib.request.Request, timeout: int) -> bytes:
-    global _site_tls_warning
-    # Scope the temporary exception to this public read-only official host.
-    # No Telegram credentials, cookies or POST requests use this opener.
     if req.data is not None or not is_official_url(req.full_url):
         raise ValueError("Geçersiz Basımevi isteği")
     verified = urllib.request.build_opener(
@@ -66,39 +98,21 @@ def read_official(req: urllib.request.Request, timeout: int) -> bytes:
     )
     try:
         with verified.open(req, timeout=timeout) as response:
-            return response.read()
+            content = response.read()
+        print("Basımevi HTTPS: sistem sertifikaları ile doğrulandı.")
+        return content
     except urllib.error.URLError as exc:
         if not isinstance(exc.reason, ssl.SSLCertVerificationError):
             raise
-        print(f"UYARI: Basımevi TLS doğrulama hatası: {exc.reason}")
-        # Inspect the presented chain with SNI. Diagnostics only: never add an
-        # unverified certificate to a trusted root store.
-        try:
-            result = subprocess.run(
-                ["openssl", "s_client", "-connect", f"{SITE_HOST}:443", "-servername", SITE_HOST, "-showcerts"],
-                input=b"", capture_output=True, timeout=8,
-            )
-            certs = re.findall(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", result.stdout, re.S)
-            print(f"TLS sunucusunun sunduğu sertifika sayısı: {len(certs)}")
-            for index, cert in enumerate(certs):
-                info = subprocess.run(
-                    ["openssl", "x509", "-noout", "-subject", "-issuer", "-dates", "-ext", "authorityInfoAccess"],
-                    input=cert, capture_output=True, timeout=3,
-                )
-                print(f"TLS sertifika {index + 1}: {info.stdout.decode('utf-8', 'replace')[:1500]}")
-            print(result.stderr.decode("utf-8", "replace")[-1200:])
-        except (OSError, subprocess.SubprocessError) as diagnostic_error:
-            print(f"TLS tanı bilgisi alınamadı: {diagnostic_error}")
-        print("UYARI: Yalnızca herkese açık resmî sayfa için geçici SSL istisnası kullanılıyor.")
-        _site_tls_warning = True
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        fallback = urllib.request.build_opener(
-            OfficialOnlyRedirect(), urllib.request.HTTPSHandler(context=context)
-        )
-        with fallback.open(req, timeout=timeout) as response:
-            return response.read()
+        print("Basımevi HTTPS: eksik YR1 / Root YR zinciri tamamlanıyor.")
+    context = repaired_tls_context()
+    verified = urllib.request.build_opener(
+        OfficialOnlyRedirect(), urllib.request.HTTPSHandler(context=context)
+    )
+    with verified.open(req, timeout=timeout) as response:
+        content = response.read()
+    print("Basımevi HTTPS: YR1 → Root YR → ISRG Root X1 zinciri ve alan adı doğrulandı.")
+    return content
 
 
 def request(
@@ -125,7 +139,7 @@ def request(
                 return read_official(req, timeout)
             with urllib.request.urlopen(req, timeout=timeout) as response:
                 return response.read()
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError, SiteUnavailable) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, subprocess.SubprocessError, SiteUnavailable) as exc:
             last_error = exc
             if attempt < attempts - 1:
                 time.sleep(3 * (attempt + 1))
@@ -218,7 +232,14 @@ def parse_issues(page: str) -> list[dict[str, str]]:
             if pdf_url:
                 break
         if not pdf_url:
-            print(f"UYARI: Aynı satırda doğrulanmış PDF yok: {number} — {issue_date}")
+            # Report the actual public links to distinguish missing links from
+            # legacy filename variations. Never infer an unpublished PDF.
+            candidates = [
+                urllib.parse.urljoin(SITE_URL, anchor["href"])
+                for cell in row for anchor in cell["links"]
+                if anchor["href"] and is_official_url(urllib.parse.urljoin(SITE_URL, anchor["href"]))
+            ]
+            print(f"UYARI: Aynı satırda doğrulanmış PDF yok: {number} — {issue_date}; bağlantılar: {candidates[:5]}")
             continue
         key = (published.year, int(number))
         if key in issues:
@@ -227,7 +248,6 @@ def parse_issues(page: str) -> list[dict[str, str]]:
             "number": str(int(number)),
             "date": issue_date,
             "url": pdf_url,
-            "tls_warning": "yes" if _site_tls_warning else "",
             "summary": " ".join(normalized(cell["text"]) for cell in row[2:])[:850].strip(),
         }
     return sorted(issues.values(), key=issue_order, reverse=True)
@@ -306,8 +326,6 @@ def issue_message(issue: dict[str, str], test: bool = False) -> str:
     ]
     if issue.get("summary"):
         lines.extend(["", f"İçerik: {issue['summary']}"])
-    if issue.get("tls_warning"):
-        lines.extend(["", "Not: Basımevi bağlantısının SSL sertifikası doğrulanamadı; haberde kullanmadan önce resmî belgeyi kontrol edin."])
     lines.extend(["", f"PDF: {issue['url']}", f"Ana sayfa: {SITE_URL}"])
     return "\n".join(lines)[:4000]
 

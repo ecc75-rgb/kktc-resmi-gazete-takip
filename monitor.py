@@ -225,7 +225,8 @@ def parse_issues(page: str) -> list[dict[str, str]]:
                 if not is_official_url(href):
                     continue
                 path = urllib.parse.unquote(urllib.parse.urlsplit(href).path)
-                match = re.search(r"/(\d{4})/(\d{1,4})\.pdf$", path, re.I)
+                # Official archive also uses revision filenames, e.g. 129_1.pdf.
+                match = re.search(r"/(\d{4})/(\d{1,4})(?:_\d+)?\.pdf$", path, re.I)
                 if match and int(match[1]) == published.year and int(match[2]) == int(number):
                     pdf_url = href
                     break

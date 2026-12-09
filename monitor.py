@@ -143,12 +143,15 @@ def fetch_issues() -> list[dict[str, str]]:
     page_url = f"{SITE_URL}?_monitor={cache_buster}"
     page = request(page_url, timeout=40, attempts=1).decode("utf-8", errors="replace")
     issues: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[int, int]] = set()
 
     for match in PDF_LINK_RE.finditer(page):
         href = html.unescape(match.group("href"))
         pdf_number_match = re.search(r"/(\d{1,4})\.pdf(?:\?|$)", href, re.IGNORECASE)
-        number = pdf_number_match.group(1) if pdf_number_match else match.group("number")
+        number = match.group("number")
+        if pdf_number_match and int(pdf_number_match.group(1)) != int(number):
+            print(f"UYARI: Sayı/PDF uyuşmazlığı atlandı: {number} / {pdf_number_match.group(1)}")
+            continue
         issue_date = match.group("date")
         pdf_url = urllib.parse.urljoin(SITE_URL, href)
         if not is_official_url(pdf_url):
@@ -159,8 +162,11 @@ def fetch_issues() -> list[dict[str, str]]:
             continue
         if published > date.today():
             continue
-        key = (number, issue_date)
+        # A newspaper number is unique within its publication year.
+        # Keep the first entry in the official newest-first list.
+        key = (published.year, int(number))
         if key in seen:
+            print(f"UYARI: Tekrarlanan sayı atlandı: {number} — {issue_date}")
             continue
         seen.add(key)
         issues.append(

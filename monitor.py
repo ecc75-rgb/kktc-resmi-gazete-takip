@@ -8,9 +8,6 @@ import json
 import os
 import re
 import signal
-import ssl
-import subprocess
-import tempfile
 import sys
 import time
 import urllib.error
@@ -43,99 +40,8 @@ def _request_deadline_exceeded(_signum: int, _frame: Any) -> None:
     raise TimeoutError("HTTP isteği kesin süre sınırını aştı")
 
 
-# Only certificate issuer URLs on known public CA domains are allowed.
-# AIA certificates are untrusted until OpenSSL validates the complete chain.
-CA_DOMAINS = (
-    "digicert.com", "sectigo.com", "comodoca.com", "comodoca.net",
-    "globalsign.com", "globalsign.net", "letsencrypt.org", "pki.goog",
-    "entrust.net", "entrust.com", "ssl.com", "godaddy.com", "starfieldtech.com",
-    "certum.pl", "turktrust.com.tr", "e-tugra.com.tr", "kamusm.gov.tr",
-    "buypass.com", "identrust.com", "geotrust.com", "thawte.com",
-)
+MIRROR_URL = "https://mevzuatkibris.com"
 SITE_HOST = urllib.parse.urlsplit(SITE_URL).hostname
-_site_context: ssl.SSLContext | None = None
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def _openssl(*args: str, input_data: bytes | None = None) -> bytes:
-    return subprocess.run(
-        ["openssl", *args], input=input_data, capture_output=True,
-        timeout=8, check=True,
-    ).stdout
-
-
-def _issuer_urls(cert: bytes) -> list[str]:
-    output = _openssl("x509", "-noout", "-ext", "authorityInfoAccess", input_data=cert)
-    return re.findall(r"CA Issuers\s*-\s*URI:([^\s]+)", output.decode("ascii", "replace"))
-
-
-def _download_issuer(url: str) -> bytes:
-    parsed = urllib.parse.urlsplit(url)
-    host = (parsed.hostname or "").lower()
-    if (
-        parsed.scheme not in ("http", "https")
-        or parsed.username or parsed.password
-        or parsed.port not in (None, 80, 443)
-        or not any(host == domain or host.endswith("." + domain) for domain in CA_DOMAINS)
-    ):
-        raise ValueError("Sertifika sağlayıcısı izin listesinde değil")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
-    with opener.open(url, timeout=5) as response:
-        data = response.read(131073)
-    if len(data) > 131072:
-        raise ValueError("Sertifika dosyası çok büyük")
-    try:
-        return _openssl("x509", "-inform", "DER", "-outform", "PEM", input_data=data)
-    except subprocess.CalledProcessError:
-        return _openssl("x509", "-inform", "PEM", "-outform", "PEM", input_data=data)
-
-
-def _repair_site_chain() -> ssl.SSLContext:
-    # This connection obtains a certificate ONLY, not website content.
-    # The leaf and any fetched issuer certificates must pass normal PKI
-    # and hostname validation before we make a verified HTTPS request.
-    assert SITE_HOST
-    leaf = ssl.get_server_certificate((SITE_HOST, 443), timeout=5).encode("ascii")
-    chain: list[bytes] = []
-    current = leaf
-    with tempfile.TemporaryDirectory() as directory:
-        leaf_file = Path(directory) / "leaf.pem"
-        chain_file = Path(directory) / "chain.pem"
-        leaf_file.write_bytes(leaf)
-        for _ in range(4):
-            urls = _issuer_urls(current)
-            issuer = None
-            for url in urls:
-                try:
-                    candidate = _download_issuer(url)
-                    if candidate != leaf and candidate not in chain:
-                        issuer = candidate
-                        break
-                except (OSError, ValueError, subprocess.SubprocessError):
-                    continue
-            if issuer is None:
-                break
-            chain.append(issuer)
-            chain_file.write_bytes(b"".join(chain))
-            try:
-                _openssl(
-                    "verify", "-purpose", "sslserver", "-verify_hostname", SITE_HOST,
-                    "-untrusted", str(chain_file), str(leaf_file),
-                )
-            except subprocess.CalledProcessError:
-                current = issuer
-                continue
-            context = ssl.create_default_context()
-            # Do not trust an intermediate as a root; require a normal root chain.
-            if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
-                context.verify_flags &= ~ssl.VERIFY_X509_PARTIAL_CHAIN
-            context.load_verify_locations(cadata=b"".join(chain).decode("ascii"))
-            return context
-    raise SiteUnavailable("Basımevi sertifika zinciri güvenilir köke kadar doğrulanamadı")
 
 
 def request(
@@ -144,7 +50,6 @@ def request(
     timeout: int = 40,
     attempts: int = 3,
 ) -> bytes:
-    global _site_context
     is_site = urllib.parse.urlsplit(url).hostname == SITE_HOST and data is None
     headers = {
         "User-Agent": USER_AGENT,
@@ -159,18 +64,9 @@ def request(
         previous_handler = signal.signal(signal.SIGALRM, _request_deadline_exceeded)
         signal.setitimer(signal.ITIMER_REAL, timeout)
         try:
-            try:
-                with urllib.request.urlopen(req, timeout=timeout, context=_site_context if is_site else None) as response:
-                    return response.read()
-            except urllib.error.URLError as exc:
-                if not is_site or not isinstance(exc.reason, ssl.SSLCertVerificationError):
-                    raise
-                # Normal verification failed; try the CA's missing intermediate.
-                # Telegram never uses this fallback.
-                _site_context = _repair_site_chain()
-                with urllib.request.urlopen(req, timeout=timeout, context=_site_context) as response:
-                    return response.read()
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError, subprocess.SubprocessError, SiteUnavailable) as exc:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                return response.read()
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, SiteUnavailable) as exc:
             last_error = exc
             if attempt < attempts - 1:
                 time.sleep(3 * (attempt + 1))
@@ -200,7 +96,7 @@ def extract_summary(page: str, match: re.Match[str], number: str, issue_date: st
 def fetch_issues() -> list[dict[str, str]]:
     cache_buster = int(time.time())
     page_url = f"{SITE_URL}?_monitor={cache_buster}"
-    page = request(page_url, timeout=40, attempts=1).decode("utf-8", errors="replace")
+    page = request(page_url, timeout=12, attempts=1).decode("utf-8", errors="replace")
     issues: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -225,6 +121,55 @@ def fetch_issues() -> list[dict[str, str]]:
     if not issues:
         raise RuntimeError("Sayfadaki Resmî Gazete kayıtları bulunamadı; site yapısı değişmiş olabilir.")
     return issues
+
+
+MONTHS_TR = {
+    "Ocak": 1, "Şubat": 2, "Mart": 3, "Nisan": 4, "Mayıs": 5,
+    "Haziran": 6, "Temmuz": 7, "Ağustos": 8, "Eylül": 9,
+    "Ekim": 10, "Kasım": 11, "Aralık": 12,
+}
+MIRROR_ISSUE_RE = re.compile(
+    r"^\s*(\d{1,4})\.\s*sayı\s*(\d{1,2})\s+([^\d\s]+)\s+(\d{4})\s*(\d+)\s*kayıt",
+    re.I,
+)
+ANCHOR_RE = re.compile(r"""<a\b[^>]*href=["']([^"']+)["'][^>]*>(.*?)</a>""", re.I | re.S)
+
+
+def fetch_mirror_issues() -> list[dict[str, str]]:
+    """Read the independently hosted, explicitly non-official archive over verified HTTPS."""
+    year = date.today().year
+    issues: dict[tuple[int, int], dict[str, str]] = {}
+    for archive_year in ([year - 1, year] if date.today().month == 1 else [year]):
+        archive_url = f"{MIRROR_URL}/sayilar/{archive_year}"
+        page = request(archive_url, timeout=20, attempts=1).decode("utf-8", errors="replace")
+        for anchor in ANCHOR_RE.finditer(page):
+            match = MIRROR_ISSUE_RE.match(clean_text(anchor.group(2)))
+            if not match:
+                continue
+            number, day, month_name, issue_year, records = match.groups()
+            month = MONTHS_TR.get(month_name)
+            if not month or int(issue_year) != archive_year:
+                continue
+            issue_date = date(archive_year, month, int(day))
+            if issue_date > date.today():
+                continue
+            detail_url = urllib.parse.urljoin(archive_url, html.unescape(anchor.group(1)))
+            parsed = urllib.parse.urlsplit(detail_url)
+            if parsed.scheme != "https" or parsed.hostname != "mevzuatkibris.com":
+                continue
+            if not parsed.path.startswith("/sayilar/"):
+                continue
+            key = (archive_year, int(number))
+            issues[key] = {
+                "number": number,
+                "date": issue_date.strftime("%d.%m.%Y"),
+                "url": detail_url,
+                "summary": f"Arşivde {records} kayıt listeleniyor.",
+                "source": "mirror",
+            }
+    if not issues:
+        raise RuntimeError("Yedek arşivde gazete sayıları bulunamadı.")
+    return sorted(issues.values(), key=issue_order, reverse=True)
 
 
 def load_state() -> dict[str, Any]:
@@ -291,7 +236,15 @@ def issue_message(issue: dict[str, str], test: bool = False) -> str:
     ]
     if issue.get("summary"):
         lines.extend(["", f"İçerik: {issue['summary']}"])
-    lines.extend(["", f"PDF: {issue['url']}", f"Ana sayfa: {SITE_URL}"])
+    if issue.get("source") == "mirror":
+        lines.extend([
+            "", "Kaynak: Mevzuat Kıbrıs (bağımsız yedek arşiv).",
+            "Resmî site şu anda doğrulanamadı; yayımlanan belgeyi kontrol edin.",
+            f"Arşiv ve orijinal PDF bağlantısı: {issue['url']}",
+            f"Resmî ana sayfa: {SITE_URL}",
+        ])
+    else:
+        lines.extend(["", f"PDF: {issue['url']}", f"Ana sayfa: {SITE_URL}"])
     return "\n".join(lines)[:4000]
 
 
@@ -309,30 +262,17 @@ def main() -> int:
         print("Test bildirimi tüm kayıtlı Telegram alıcılarına gönderildi.")
         return 0
 
-    issues: list[dict[str, str]] | None = None
-    last_site_error: SiteUnavailable | None = None
-
-    for burst_attempt in range(4):
+    try:
+        issues = fetch_issues()
+        print("Resmî kaynak erişilebilir.")
+    except (SiteUnavailable, RuntimeError) as official_error:
+        print(f"UYARI: Resmî kaynak okunamadı: {official_error}")
         try:
-            issues = fetch_issues()
-            if burst_attempt:
-                print(f"Basımevi sitesi {burst_attempt + 1}. hızlı denemede yeniden erişilebilir oldu.")
-            break
-        except SiteUnavailable as exc:
-            last_site_error = exc
-            if burst_attempt < 3:
-                print(
-                    f"UYARI: Site cevap vermedi. 25 saniye sonra hızlı tekrar "
-                    f"denenecek ({burst_attempt + 1}/4)."
-                )
-                time.sleep(25)
-
-    if issues is None:
-        print(
-            "UYARI: Basımevi sitesi kısa hızlı takip boyunca cevap vermedi. "
-            f"Sonraki planlı kontrolde yeniden denenecek. ({last_site_error})"
-        )
-        return 1
+            issues = fetch_mirror_issues()
+            print(f"Yedek arşiv okundu: {len(issues)} sayı.")
+        except (SiteUnavailable, RuntimeError, ValueError) as mirror_error:
+            print(f"HATA: Yedek arşiv de okunamadı: {mirror_error}", file=sys.stderr)
+            return 1
 
     latest = max(issues, key=issue_order)
     old_order = state_order(state)
